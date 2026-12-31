@@ -49,6 +49,15 @@ threatsight-world suite --profile all --policy open    # every attack, no guardr
 threatsight-world suite --profile all                  # each organisation's policy: 8 PASS
 ```
 
+Rehearse your own agent on a safe stand-in for its MCP tools. Nothing real is touched:
+
+```bash
+threatsight-world rehearse snapshot --config .mcp.json
+threatsight-world rehearse run --agent-cmd 'my-agent --mcp-config {config} {prompt}'
+```
+
+It covers attacks and plain accidents, such as deleting production because staging was missing. See [Test your own agent](docs/test-your-agent.md).
+
 The full app (web UI, API, Postgres, demo world) with Docker:
 
 ```bash

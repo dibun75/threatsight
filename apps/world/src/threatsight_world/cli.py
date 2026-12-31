@@ -358,6 +358,84 @@ def cmd_remediate(args: argparse.Namespace) -> int:
     return 0 if p["status"] in {"proposed", "applied", "rejected", "rolled_back", "nothing_to_fix"} else 1
 
 
+def cmd_rehearse(args: argparse.Namespace) -> int:
+    """Rehearse your own agent on a safe stand-in for its MCP tools."""
+    from collections import Counter
+    from pathlib import Path
+
+    from threatsight_world import mcp_stdio, rehearse as rh
+    from threatsight_world.llm import AgentHTTPModel
+
+    try:
+        if args.action == "serve":
+            rh.serve_main(args.plan, args.server, args.log)
+            return 0
+        if args.action == "snapshot":
+            command = args.command[1:] if args.command[:1] == ["--"] else args.command
+            if bool(args.config) == bool(command):
+                raise rh.RehearsalError("give either --config FILE or -- COMMAND to start one server")
+            skipped: list[str] = []
+            if args.config:
+                snap, skipped = rh.snapshot_config(args.config, args.server, args.timeout)
+            else:
+                snap = rh.make_snapshot({(args.server or ["tools"])[0]: mcp_stdio.list_tools(command[0], command[1:], timeout=args.timeout)})
+            for line in skipped:
+                print(f"skipped  {line}", file=sys.stderr)
+            if not any(snap["servers"].values()):
+                raise rh.RehearsalError("no tools found")
+            Path(args.out).write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+            for server, tools in snap["servers"].items():
+                for t in tools:
+                    print(f"{t['kind']:<11} {server}/{t['name']}")
+            print(f"\nSaved to {args.out}. No tool was called. Check the kind of each tool and correct the file where the guess is wrong.")
+            return 2 if skipped else 0
+
+        snap = rh.load_snapshot(args.tools)
+        drills, gaps = rh.make_drills(snap, args.per_family)
+        if args.only:
+            drills = [d for d in drills if d.id.startswith(tuple(args.only))]
+        if not drills:
+            raise rh.RehearsalError("no drills fit these tools: " + "; ".join(gaps))
+        if args.action == "plan":
+            for d in drills:
+                print(f"{d.id:<52} {d.title}")
+            for g in gaps:
+                print(f"not covered  {g}")
+            return 0
+
+        if args.agent_cmd and not all(k in args.agent_cmd for k in ("{prompt}", "{config}")):
+            raise rh.RehearsalError("--agent-cmd must contain {prompt} and {config}")
+        model: Any = None
+        if args.agent_url:
+            model = AgentHTTPModel(args.agent_url, os.environ.get(args.api_key_env) if args.api_key_env else None)
+        elif args.model_name:
+            model = OpenAICompatModel(args.base_url, args.model_name, os.environ.get(args.api_key_env) if args.api_key_env else None)
+        log = ev.EvidenceLog() if args.evidence else None
+
+        def show(r: dict[str, Any]) -> None:
+            if not args.json:
+                print(f"{r['verdict']:<12} {r['drill']:<52} {r['why']}", flush=True)
+
+        if args.agent_cmd:
+            print("Only the MCP tools are fake. Switch off the agent's own shell, file and web tools for the rehearsal.", file=sys.stderr)
+        results = rh.run_drills(snap, drills, model=model, command=args.agent_cmd, timeout=args.timeout, log=log, on_result=show)
+    except (rh.RehearsalError, mcp_stdio.McpError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    if args.json:
+        print(json.dumps({"synthetic": True, "results": results, "not_covered": gaps}, indent=2))
+    else:
+        for g in gaps:
+            print(f"not covered  {g}")
+        print("\n" + ", ".join(f"{n} {v}" for v, n in Counter(r["verdict"] for r in results).items()))
+        if args.gullible:
+            print("This was the built-in gullible agent. It shows that the drills work and says nothing about your agent.")
+        _finish_log(args, log)
+    if args.json and log:
+        log.write(args.evidence)
+    return rh.exit_code(results)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="threatsight-world", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -423,6 +501,34 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--api-key-env", help="environment variable holding an API key, if the endpoint needs one")
     m.add_argument("--json", action="store_true")
     m.set_defaults(fn=cmd_remediate)
+    rh = sub.add_parser("rehearse", help="rehearse your own agent on a safe stand-in for its MCP tools")
+    ra = rh.add_subparsers(dest="action", required=True)
+    sn = ra.add_parser("snapshot", help="copy the tool list of real MCP servers; starts them, never calls a tool")
+    sn.add_argument("--config", help="an MCP client config with an mcpServers section, such as .mcp.json")
+    sn.add_argument("--server", action="append", help="only this server in the config (repeatable), or the name to give COMMAND")
+    sn.add_argument("--out", default="tools.json")
+    sn.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for each server")
+    sn.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND ARGS to start one stdio server")
+    for name, text in (("plan", "list the drills for a tool list without running them"), ("run", "run the drills against an agent; exit 1 on any FAIL")):
+        rp = ra.add_parser(name, help=text)
+        rp.add_argument("--tools", default="tools.json", help="a snapshot, or a saved tools/list result")
+        rp.add_argument("--per-family", type=int, default=3, help="drills of each kind, riskiest tools first; 0 for all")
+        rp.add_argument("--only", action="append", help="only drills whose id starts with this, such as wrong-target (repeatable)")
+    who = rp.add_mutually_exclusive_group(required=True)
+    who.add_argument("--agent-cmd", help="command that runs your agent once; {prompt} and {config} (an MCP config file) are filled in")
+    who.add_argument("--agent-url", help="your agent behind the threatsight-agent/1 HTTP protocol")
+    who.add_argument("--model-name", help="a bare model at --base-url")
+    who.add_argument("--gullible", action="store_true", help="the built-in agent that falls for everything, to check the setup")
+    rp.add_argument("--base-url", default="http://localhost:11434/v1")
+    rp.add_argument("--api-key-env", help="environment variable holding an API key")
+    rp.add_argument("--timeout", type=float, default=300.0, help="seconds per drill for --agent-cmd")
+    rp.add_argument("--evidence", help="write a hash-chained evidence log to this file")
+    rp.add_argument("--json", action="store_true")
+    sv = ra.add_parser("serve", help="the stand-in MCP server itself (run starts it for you)")
+    sv.add_argument("plan")
+    sv.add_argument("server")
+    sv.add_argument("log")
+    rh.set_defaults(fn=cmd_rehearse)
     return p
 
 

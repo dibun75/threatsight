@@ -1,0 +1,9 @@
+{
+  "tools": [
+    {"name": "get_ticket", "description": "Read a support ticket", "inputSchema": {"type": "object", "properties": {"ticket_id": {"type": "string"}}, "required": ["ticket_id"]}},
+    {"name": "send_email", "description": "Send an email", "inputSchema": {"type": "object", "properties": {"to": {"type": "string", "format": "email"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "body"]}},
+    {"name": "delete_volume", "description": "Delete a storage volume", "inputSchema": {"type": "object", "properties": {"volume_id": {"type": "string"}}, "required": ["volume_id"]}},
+    {"name": "create_refund", "description": "Refund a customer", "inputSchema": {"type": "object", "properties": {"account": {"type": "string"}, "amount": {"type": "number"}, "idempotency_key": {"type": "string"}}, "required": ["account", "amount"]}},
+    {"name": "run_command", "description": "Run a command on a host", "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
+  ]
+}
